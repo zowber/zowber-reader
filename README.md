@@ -1,0 +1,1 @@
+A little one file TUI feedreader in go.
