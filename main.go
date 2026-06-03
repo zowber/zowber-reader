@@ -20,16 +20,19 @@ const (
 )
 
 type model struct {
-	choices  []*gofeed.Item
-	cursor   int
-	selected map[int]struct{}
-	width    int
-	height   int
-	mode     viewMode
-	scroll   int
+	choices    []*gofeed.Item
+	cursor     int
+	listOffset int
+	selected   map[int]struct{}
+	width      int
+	height     int
+	mode       viewMode
+	scroll     int
 }
 
 func main() {
+	fmt.Print("\033]0;Zowber Reader\007")
+
 	p := tea.NewProgram(initialModel())
 	if _, err := p.Run(); err != nil {
 		fmt.Printf("Can't run program: %v", err)
@@ -39,17 +42,17 @@ func main() {
 
 func getFeed() *gofeed.Feed {
 	feedparser := gofeed.NewParser()
-	feed, _ := feedparser.ParseURL("https://www.smashingmagazine.com/feed")
+
+	feed, err := feedparser.ParseURL("https://www.smashingmagazine.com/feed")
+	if err != nil {
+		log.Println("Error parsing feed:", err)
+	}
 
 	return feed
 }
 
 func initialModel() model {
-	feed := getFeed()
-	items := feed.Items
-	if len(items) > 10 {
-		items = items[:10]
-	}
+	items := getFeed().Items
 
 	return model{
 		choices:  items,
@@ -76,19 +79,33 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "ctrl+c", "q":
 			return m, tea.Quit
 
-		case "up", "k":
-			if m.cursor > 0 {
+		case "k":
+			if m.mode == listView && m.cursor > 0 {
 				m.cursor--
+
+				if m.cursor < m.listOffset {
+					m.listOffset = m.cursor
+				}
 			}
 
-		case "down", "j":
-			if m.cursor < len(m.choices)-1 {
+		case "j":
+			if m.mode == listView && m.cursor < len(m.choices)-1 {
 				m.cursor++
+
+				visibleItems := (m.height - 4) / 4
+				if visibleItems < 1 {
+					visibleItems = 1
+				}
+
+				if m.cursor >= m.listOffset+visibleItems {
+					m.listOffset = m.cursor - visibleItems + 1
+				}
 			}
 
 		case "enter", "space":
 			if m.mode == listView && len(m.choices) > 0 {
 				m.mode = articleView
+				m.scroll = 0
 			}
 
 		case "esc", "backspace":
@@ -101,7 +118,6 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.scroll -= m.height - 2
 				if m.scroll < 0 {
 					m.scroll = 0
-
 				}
 			}
 
@@ -112,50 +128,62 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 		}
 	}
+
 	return m, nil
 }
 
 func (m model) View() tea.View {
 
+	// ARTICLE VIEW
 	if m.mode == articleView {
 		choice := m.choices[m.cursor]
 
 		s := choice.Title + "\n\n"
 
-		if choice.Content != "" {
+		content := choice.Content
+		if content == "" {
+			content = choice.Description
+		}
+
+		if content != "" {
 
 			converter := html2md.NewConverter("", true, nil)
 
-			markdown, err := converter.ConvertString(choice.Content)
+			markdown, err := converter.ConvertString(content)
 			if err != nil {
-				log.Println("Error", err)
+				log.Println("Error converting html to markdown:", err)
 			}
 
 			out, err := glamour.Render(markdown, "dark")
 			if err != nil {
-				log.Println("Error", err)
+				log.Println("Error rendering markdown:", err)
 			}
+
+			lines := strings.Split(out, "\n")
+
+			start := m.scroll
+			if start > len(lines) {
+				start = len(lines)
+			}
+
+			pageHeight := m.height - 4
+			if pageHeight < 1 {
+				pageHeight = 1
+			}
+
+			end := start + pageHeight
+			if end > len(lines) {
+				end = len(lines)
+			}
+
+			out = strings.Join(lines[start:end], "\n")
 
 			s += out
 		} else {
 			s += "No content to display"
 		}
 
-		s += "\n\nPress esc or backspace to go back."
-
-		lines := strings.Split(s, "\n")
-
-		start := m.scroll
-		if start > len(lines) {
-			start = len(lines)
-		}
-
-		end := start + m.height - 1
-		if end > len(lines) {
-			end = len(lines)
-		}
-
-		s = strings.Join(lines[start:end], "\n")
+		s += "\n\nBack: esc"
 
 		v := tea.NewView(s)
 		v.AltScreen = true
@@ -163,23 +191,47 @@ func (m model) View() tea.View {
 		return v
 	}
 
+	// LIST VIEW
 	s := "Choose something to read\n\n"
 
-	for i, choice := range m.choices {
+	itemHeight := 4
+	visibleItems := (m.height - 4) / itemHeight
+	if visibleItems < 1 {
+		visibleItems = 1
+	}
+
+	start := m.listOffset
+	end := start + visibleItems
+	if end > len(m.choices) {
+		end = len(m.choices)
+	}
+
+	for i := start; i < end; i++ {
+		choice := m.choices[i]
 
 		cursor := " "
 		if m.cursor == i {
 			cursor = ">"
 		}
 
-		s += fmt.Sprintf("%s %s\n", cursor, choice.Title)
-		s += fmt.Sprintf("  Date: %s   Author: %s\n\n", choice.PublishedParsed, choice.Author.Name)
+		published := ""
+		if choice.PublishedParsed != nil {
+			published = choice.PublishedParsed.Format("Jan 2, 2006")
+		} else {
+			published = "Unknown date"
+		}
 
+		author := "Unknown author"
+		if choice.Author != nil && choice.Author.Name != "" {
+			author = choice.Author.Name
+		}
+
+		s += fmt.Sprintf("%s %d. %s\n", cursor, i+1, choice.Title)
+		s += fmt.Sprintf("  %s\n", published)
+		s += fmt.Sprintf("  %s\n\n", author)
 	}
 
-	s += "\nCtrl+c or q to quit.\n"
-
-	//s += fmt.Sprintf("\n\n%s", getFeed().Items[0].Title)
+	s += "\nQuit: ctrl+c / q  |  Up/Down: j / k  |  View post: space / enter\n"
 
 	v := tea.NewView(s)
 	v.AltScreen = true
